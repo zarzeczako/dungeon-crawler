@@ -63,6 +63,19 @@ def go_forward(session_id):
     else:
         print("No enemy spawned.")
 
+def show_stats(session_id):
+    res = requests.get(f"{GAME_URL}/state", params={"session_id": session_id})
+    res.raise_for_status()
+    data = res.json()
+    stats = data["player"]
+    print("\n--- Player Stats ---")
+    print(f"Name: {stats['name']}")
+    print(f"Level: {stats['level']}")
+    print(f"EXP: {stats['exp']} / {stats['exp_to_next']}")
+    print(f"HP: {stats['hp']} / {stats['max_hp']}")
+    print(f"Attack: {stats['attack']}")
+    print(f"Defense: {stats['defense']}")
+    print("--------------------")
 
 def game_loop(session_id):
     while True:
@@ -78,7 +91,7 @@ def game_loop(session_id):
             break
 
         print(f"\nCurrent room: {room_desc}")
-        print(f"HP: {player_hp}")
+        
 
         if enemy_alive:
             action = input("\nWhat do you do? (attack/run/inventory/quit): ").strip().lower()
@@ -124,14 +137,17 @@ def game_loop(session_id):
                 print("\nWhat do you want to do next?")
                 print("1. Go forward")
                 print("2. Check inventory")
-                print("3. Quit")
-                choice = input("Select option (1-3): ").strip()
+                print("3. Stats")
+                print("4. Quit")
+                choice = input("Select option (1-4): ").strip()
                 if choice == "1":
                     go_forward(session_id)
                     break
                 elif choice == "2":
                     use_item(session_id)
                 elif choice == "3":
+                    show_stats(session_id)
+                elif choice == "4":
                     print("You gave up.")
                     exit()
                 else:

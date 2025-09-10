@@ -69,7 +69,6 @@ def use_item(payload: UseItemIn):
     items = INVENTORY_STORE.get(payload.session_id, [])
     # Accept "gold", "gold xN", or any "gold:*"
     if payload.item.startswith("gold"):
-        # Find any gold in inventory
         gold_items = [item for item in items if item.startswith("gold:")]
         if not gold_items:
             raise HTTPException(status_code=400, detail="You don't have any gold.")
@@ -78,7 +77,8 @@ def use_item(payload: UseItemIn):
             "hp_change": 0,
             "item_removed": False
         }
-    if payload.item == "potion":
+    # Accept "potion" or "potion xN"
+    if payload.item.startswith("potion"):
         if items.count("potion") == 0:
             raise HTTPException(status_code=400, detail="You don't have that item.")
         if payload.current_hp >= payload.max_hp:
@@ -94,6 +94,4 @@ def use_item(payload: UseItemIn):
                 "hp_change": 20,
                 "item_removed": True
              }
-    if payload.item not in items:
-        raise HTTPException(status_code=400, detail="You don't have that item.")
     raise HTTPException(status_code=400, detail="Unknown item")

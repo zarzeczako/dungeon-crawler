@@ -10,7 +10,7 @@ app = FastAPI(title="Dungeon Crawler - Game Service")
 
 ENEMY_SERVICE_URL = os.getenv("ENEMY_SERVICE_URL", "http://127.0.0.1:8001")
 INVENTORY_SERVICE_URL = os.getenv("INVENTORY_SERVICE_URL", "http://127.0.0.1:8002")
-
+PLAYER_SERVICE_URL = os.getenv("PLAYER_SERVUCE_URL", "http://127.0.0.1:8003")
 SESSIONS = {}
 
 # --- MODELS ---
@@ -32,12 +32,19 @@ class ActionOut(BaseModel):
     player_hp: int
     enemy: Optional[dict] = None
     room_cleared: Optional[bool] = False
+    exp: Optional[int] = None
+    level: Optional[int] = None
 
 class UseItemIn(BaseModel):
     session_id: str
     item: str
 
 # --- HELPERS ---
+def fetch_player_stats(player_name: str):
+    res = requests.get(f"{PLAYER_SERVICE_URL}/state", params={"name": player_name}, timeout=2)
+    res.raise_for_status()
+    return res.json()
+
 def fetch_enemy_from_service():
     r = requests.get(f"{ENEMY_SERVICE_URL}/enemy", timeout=2)
     r.raise_for_status()
@@ -63,24 +70,34 @@ def init_inventory(session_id: str):
 @app.post("/start", response_model=StartOut)
 def start_game(payload: StartIn):
     session_id = str(uuid.uuid4())
-    player = {
-        "name": payload.player,
-        "hp": 100,
-        "max_hp": 100,
-        "attack": 10,
-        "defense": 2,
-        "position": 0,
-        "rooms_cleared": 0,
-        "inventory": [],
-    }
+    player_name = payload.player
+
+    # Create player in player-service ONLY ONCE
+    try:
+        res = requests.post(f"{PLAYER_SERVICE_URL}/create", json={"name": player_name}, timeout=2)
+        res.raise_for_status()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Player service error: {e}")
 
     enemy = fetch_enemy_from_service()
     room = {"type": "enemy", "enemy": enemy, "description": f"You see a {enemy['name']}."}
-    SESSIONS[session_id] = {"player": player, "current_room": room, "status": "ongoing"}
+    SESSIONS[session_id] = {
+        "player_name": player_name,
+        "current_hp": None,  # will be set after fetching stats
+        "position": 0,
+        "rooms_cleared": 0,
+        "inventory": [],
+        "current_room": room,
+        "status": "ongoing"
+    }
+
+    # Set current HP from player-service
+    stats = fetch_player_stats(player_name)
+    SESSIONS[session_id]["current_hp"] = stats["hp"]
 
     init_inventory(session_id)
 
-    return {"session_id": session_id, "message": f"Welcome, {player['name']}!", "room": room}
+    return {"session_id": session_id, "message": f"Welcome, {player_name}!", "room": room}
 
 @app.post("/action", response_model=ActionOut)
 def do_action(payload: ActionIn):
@@ -89,31 +106,33 @@ def do_action(payload: ActionIn):
         raise HTTPException(status_code=404, detail="Session not found")
 
     if session["status"] != "ongoing":
-        return {"status": session["status"], "message": "Game already finished.", "player_hp": session["player"]["hp"]}
+        stats = fetch_player_stats(session["player_name"])
+        return {"status": session["status"], "message": "Game already finished.", "player_hp": stats["hp"], "exp": stats["exp"], "level": stats["level"]}
 
-    player = session["player"]
+    player_name = session["player_name"]
+    stats = fetch_player_stats(player_name)
     room = session["current_room"]
     enemy = room.get("enemy")
 
     if not enemy:
-        return {"status": "ongoing", "message": "Room is empty. Go forward to continue.", "player_hp": player["hp"], "enemy": None}
+        return {"status": "ongoing", "message": "Room is empty. Go forward to continue.", "player_hp": stats["hp"], "enemy": None, "exp": stats["exp"], "level": stats["level"]}
 
     if payload.action == "attack":
-        dmg = roll_player_damage(player["attack"], enemy.get("defense", 0))
+        dmg = roll_player_damage(stats["attack"], enemy.get("defense", 0))
         enemy["hp"] -= dmg
         msg = f"You hit the {enemy['name']} for {dmg} damage. "
 
         if enemy["hp"] > 0:
-            edmg = roll_enemy_damage(enemy["attack"], player.get("defense", 0))
-            player["hp"] -= edmg
+            edmg = roll_enemy_damage(enemy["attack"], stats["defense"])
+            session["current_hp"] = max(0, session["current_hp"] - edmg)
             msg += f"The {enemy['name']} hits you for {edmg} damage."
-            if player["hp"] <= 0:
+            if session["current_hp"] <= 0:
                 session["status"] = "dead"
-                return {"status": "dead", "message": msg + " You died.", "player_hp": 0, "enemy": enemy}
-            return {"status": "ongoing", "message": msg, "player_hp": player["hp"], "enemy": enemy}
+                return {"status": "dead", "message": msg + " You died.", "player_hp": 0, "enemy": enemy, "exp": stats["exp"], "level": stats["level"]}
+            return {"status": "ongoing", "message": msg, "player_hp": session["current_hp"], "enemy": enemy, "exp": stats["exp"], "level": stats["level"]}
         else:
-            player["rooms_cleared"] += 1
-            player["position"] += 1
+            session["rooms_cleared"] += 1
+            session["position"] += 1
             drop_msg = ""
             try:
                 loot_res = requests.post(f"{ENEMY_SERVICE_URL}/enemy/loot", json=enemy, timeout=2)
@@ -123,7 +142,6 @@ def do_action(payload: ActionIn):
                 if loot.get("drop_potion"):
                     requests.post(f"{INVENTORY_SERVICE_URL}/add_item",
                                   json={"session_id": payload.session_id, "item": "potion"}).raise_for_status()
-                    player["inventory"].append("potion")
                     drop_msg += " The enemy dropped a potion!"
                 # Gold drop
                 gold_amount = loot.get("gold", 0)
@@ -131,29 +149,48 @@ def do_action(payload: ActionIn):
                     gold_item = f"gold:{gold_amount}"
                     requests.post(f"{INVENTORY_SERVICE_URL}/add_item",
                                   json={"session_id": payload.session_id, "item": gold_item}).raise_for_status()
-                    player["inventory"].append(gold_item)
                     drop_msg += f" You found {gold_amount} gold!"
+                # EXP drop (only ONCE!)
+                exp_amount = enemy.get("exp", 0)
+                exp_res = requests.post(f"{PLAYER_SERVICE_URL}/add_exp", params={"name": player_name, "exp": exp_amount})
+                exp_res.raise_for_status()
+                new_stats = exp_res.json()
+                drop_msg += f" You gained {exp_amount} EXP!"
+                if new_stats.get("leveled_up"):
+                    drop_msg += f" Congratulations! You reached level {new_stats['level']}!"
+                    # Only update max_hp, and clamp current_hp if needed
+                    max_hp = new_stats["max_hp"]
+                    session["current_hp"] = min(session["current_hp"], max_hp)
+                # Do NOT overwrite current_hp with stats["hp"]!
             except Exception as e:
-                drop_msg += " Enemy dropped an item, but inventory-service or enemy-service unreachable."
+                drop_msg += " Enemy dropped an item, but inventory-service, enemy-service, or player-service unreachable."
             msg += f"You killed the {enemy['name']}!{drop_msg}"
             room["enemy"] = None
-            return {"status": "cleared", "message": msg, "player_hp": player["hp"], "enemy": None, "room_cleared": True}
+            return {
+                "status": "cleared",
+                "message": msg,
+                "player_hp": session["current_hp"],
+                "enemy": None,
+                "room_cleared": True,
+                "exp": new_stats["exp"],
+                "level": new_stats["level"]
+            }
 
     elif payload.action == "run":
         success = random.random() < 0.5
         if success:
-            player["position"] += 1
+            session["position"] += 1
             msg = "You managed to run away."
             room["enemy"] = None
-            return {"status": "ongoing", "message": msg, "player_hp": player["hp"], "enemy": None, "room_cleared" : True}
+            return {"status": "ongoing", "message": msg, "player_hp": session["current_hp"], "enemy": None, "room_cleared" : True, "exp": stats["exp"], "level": stats["level"]}
         else:
-            edmg = roll_enemy_damage(enemy["attack"], player.get("defense", 0))
-            player["hp"] -= edmg
+            edmg = roll_enemy_damage(enemy["attack"], stats["defense"])
+            session["current_hp"] = max(0, session["current_hp"] - edmg)
             msg = f"You failed to run. The {enemy['name']} hits you for {edmg} damage."
-            if player["hp"] <= 0:
+            if session["current_hp"] <= 0:
                 session["status"] = "dead"
-                return {"status": "dead", "message": msg + " You died.", "player_hp": 0, "enemy": enemy}
-            return {"status": "ongoing", "message": msg, "player_hp": player["hp"], "enemy": enemy}
+                return {"status": "dead", "message": msg + " You died.", "player_hp": 0, "enemy": enemy, "exp": stats["exp"], "level": stats["level"]}
+            return {"status": "ongoing", "message": msg, "player_hp": session["current_hp"], "enemy": enemy, "exp": stats["exp"], "level": stats["level"]}
 
     else:
         raise HTTPException(status_code=400, detail="Unknown action. Use 'attack' or 'run'.")
@@ -163,47 +200,30 @@ def use_item(payload: UseItemIn):
     session = SESSIONS.get(payload.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    player_name = session["player_name"]
+    stats = fetch_player_stats(player_name)
+    current_hp = session["current_hp"]
+    max_hp = stats["max_hp"]
 
-    player = session["player"]
-    room = session["current_room"]
-    enemy = room.get("enemy")
-
-    # Budujemy request do inventory-service z HP
-    request_data = {
-        "session_id": payload.session_id,
-        "item": payload.item,
-        "current_hp": player["hp"],
-        "max_hp": player["max_hp"]
-    }
-
-    try:
-        r = requests.post(f"{INVENTORY_SERVICE_URL}/use_item", json=request_data, timeout=2)
-        r.raise_for_status()
-        result = r.json()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inventory service error: {e}")
-
-    # Aplikacja efektu
-    if "hp_change" in result:
-        player["hp"] = min(player["max_hp"], player["hp"] + result["hp_change"])
-
-    msg = result["message"]
-
-    # Jeśli wróg żyje, kontratak
-    if enemy and enemy.get("hp", 0) > 0:
-        edmg = roll_enemy_damage(enemy["attack"], player.get("defense", 0))
-        player["hp"] -= edmg
-        msg += f" The {enemy['name']} strikes you for {edmg} damage."
-        if player["hp"] <= 0:
-            session["status"] = "dead"
-            return {"message": msg + " You died.", "player_hp": 0}
-
+    res = requests.post(
+        f"{INVENTORY_SERVICE_URL}/use_item",
+        json={
+            "session_id": payload.session_id,
+            "item": payload.item,
+            "current_hp": current_hp,
+            "max_hp": max_hp
+        }
+    )
+    if res.status_code != 200:
+        raise HTTPException(status_code=res.status_code, detail=res.json().get("detail", "Inventory error"))
+    data = res.json()
+    # Fix: Accept "potion" or "potion xN"
+    if payload.item.startswith("potion") and data["item_removed"]:
+        session["current_hp"] = min(current_hp + data["hp_change"], max_hp)
     return {
-        "message": msg,
-        "player_hp": player["hp"],
-        "current_hp": player["hp"],
-        "max_hp": player["max_hp"],
-        "enemy": enemy
+        "message": data["message"],
+        "current_hp": session["current_hp"],
+        "max_hp": max_hp
     }
 
 
@@ -218,38 +238,45 @@ def go_forward_endpoint(payload: dict = Body(...)):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    player = session["player"]
     room = session["current_room"]
 
     if room.get("enemy") is not None:
         return {"message": "Cannot move forward, enemy is alive!"}
 
-    # generujemy nowego wroga
+    # Generate new enemy
     new_enemy = fetch_enemy_from_service()
     room["enemy"] = new_enemy
     room["description"] = f"You see a {new_enemy['name']}."
     return {"enemy": new_enemy, "description": room["description"]}
-
-
 
 @app.get("/next-action")
 def next_action(session_id: str):
     session = SESSIONS.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    player = session["player"]
+    player_name = session["player_name"]
+    stats = fetch_player_stats(player_name)
     room = session["current_room"]
 
     if session["status"] == "dead":
-        return {"message": "You are dead.", "player_hp": player["hp"], "status": "dead"}
+        return {"message": "You are dead.", "player_hp": session["current_hp"], "status": "dead"}
 
     if room.get("enemy") is None:
-        return {"message": "Room is empty. Go forward to continue.", "player_hp": player["hp"], "options": ["forward", "inventory"]}
-    return {"message": "Choose what to do next.", "player_hp": player["hp"], "options": ["attack", "run", "inventory"]}
+        return {"message": "Room is empty. Go forward to continue.", "player_hp": session["current_hp"], "options": ["forward", "inventory"]}
+    return {"message": "Choose what to do next.", "player_hp": session["current_hp"], "options": ["attack", "run", "inventory"]}
 
 @app.get("/state")
 def get_state(session_id: str):
     session = SESSIONS.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    return {"player": session["player"], "current_room": session["current_room"], "status": session["status"]}
+    player_name = session["player_name"]
+    stats = fetch_player_stats(player_name)
+    # Always show current HP from session!
+    stats["hp"] = session["current_hp"]
+    return {
+        "player": stats,
+        "current_room": session["current_room"],
+        "status": session["status"],
+        "current_hp": session["current_hp"]
+    }
