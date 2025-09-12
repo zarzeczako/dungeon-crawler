@@ -25,6 +25,9 @@ class UseItemOut(BaseModel):
     hp_change: int = 0
     item_removed: bool = False
 
+class CreateSessionIn(BaseModel):
+    session_id: str
+
 @app.get("/inventory/{session_id}", response_model=InventoryOut)
 def get_inventory(session_id: str):
     items = INVENTORY_STORE.get(session_id, [])
@@ -59,6 +62,32 @@ def add_item(payload: AddItemIn):
 @app.post("/remove_item")
 def remove_item(payload: AddItemIn):
     items = INVENTORY_STORE.get(payload.session_id, [])
+    if payload.item.startswith("gold:"):
+        try:
+            gold_to_remove = int(payload.item.split(":")[1])
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid gold format")
+        gold_items = [item for item in items if item.startswith("gold:")]
+        total_gold = sum(int(item.split(":")[1]) for item in gold_items)
+        if total_gold < gold_to_remove:
+            raise HTTPException(status_code=400, detail="Not enough gold")
+        # Remove gold by decrementing gold items
+        gold_left = gold_to_remove
+        new_items = []
+        for item in items:
+            if item.startswith("gold:") and gold_left > 0:
+                amount = int(item.split(":")[1])
+                if amount <= gold_left:
+                    gold_left -= amount
+                    continue  # Remove this item
+                else:
+                    new_items.append(f"gold:{amount - gold_left}")
+                    gold_left = 0
+            else:
+                new_items.append(item)
+        INVENTORY_STORE[payload.session_id] = new_items
+        return {"message": f"{payload.item} removed from inventory."}
+    # Non-gold items
     if payload.item in items:
         items.remove(payload.item)
         return {"message": f"{payload.item} removed from inventory."}
@@ -95,3 +124,10 @@ def use_item(payload: UseItemIn):
                 "item_removed": True
              }
     raise HTTPException(status_code=400, detail="Unknown item")
+
+@app.post("/create_session")
+def create_session(payload: CreateSessionIn):
+    session_id = payload.session_id
+    if session_id not in INVENTORY_STORE:
+        INVENTORY_STORE[session_id] = []
+    return {"message": f"Session {session_id} created."}

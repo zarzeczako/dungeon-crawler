@@ -11,6 +11,7 @@ app = FastAPI(title="Dungeon Crawler - Game Service")
 ENEMY_SERVICE_URL = os.getenv("ENEMY_SERVICE_URL", "http://127.0.0.1:8001")
 INVENTORY_SERVICE_URL = os.getenv("INVENTORY_SERVICE_URL", "http://127.0.0.1:8002")
 PLAYER_SERVICE_URL = os.getenv("PLAYER_SERVUCE_URL", "http://127.0.0.1:8003")
+NPC_SERVICE_URL = os.getenv("NPC_SERVICE_URL", "http://127.0.0.1:8004")
 SESSIONS = {}
 
 # --- MODELS ---
@@ -217,37 +218,113 @@ def use_item(payload: UseItemIn):
     if res.status_code != 200:
         raise HTTPException(status_code=res.status_code, detail=res.json().get("detail", "Inventory error"))
     data = res.json()
-    # Fix: Accept "potion" or "potion xN"
+    actual_restore = min(data["hp_change"], max_hp - current_hp) if data["item_removed"] else 0
     if payload.item.startswith("potion") and data["item_removed"]:
         session["current_hp"] = min(current_hp + data["hp_change"], max_hp)
+        message = f"Potion used! Restores {actual_restore} HP."
+    else:
+        message = data["message"]
+
+    # If in battle, enemy attacks after potion use
+    room = session["current_room"]
+    enemy = room.get("enemy")
+    enemy_attack_msg = ""
+    if enemy and enemy.get("hp", 0) > 0:
+        edmg = roll_enemy_damage(enemy["attack"], stats["defense"])
+        session["current_hp"] = max(0, session["current_hp"] - edmg)
+        enemy_attack_msg = f"\nThe {enemy['name']} hits you for {edmg} damage."
+        message += enemy_attack_msg
+
     return {
-        "message": data["message"],
+        "message": message,
         "current_hp": session["current_hp"],
         "max_hp": max_hp
     }
 
 
 
+@app.post("/city")
+def go_to_city(payload: dict = Body(...)):
+    session_id = payload.get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=400, detail="Missing session_id")
+    session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    # Set current room to city
+    session["current_room"] = {"type": "city", "description": "You arrive in the city. Meet the NPCs!"}
+    return requests.post(f"{NPC_SERVICE_URL}/city", json={"session_id": session_id}).json()
+
+@app.post("/npc/medic")
+def npc_medic(payload: dict = Body(...)):
+    session_id = payload.get("session_id")
+    session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    res = requests.post(f"{NPC_SERVICE_URL}/npc/medic", json={"session_id": session_id})
+    data = res.json()
+    if data.get("heal") == "full":
+        player_name = session["player_name"]
+        stats = fetch_player_stats(player_name)
+        session["current_hp"] = stats["max_hp"]
+    return data
+
+@app.post("/npc/summoner")
+def npc_summoner(payload: dict = Body(...)):
+    session_id = payload.get("session_id")
+    session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    res = requests.post(f"{NPC_SERVICE_URL}/npc/summoner", json={"session_id": session_id})
+    data = res.json()
+    # Set hard enemy as current room enemy
+    if "enemy" in data:
+        session["current_room"] = {
+            "type": "enemy",
+            "enemy": data["enemy"],
+            "description": f"You see a {data['enemy']['name']} (hard enemy)."
+        }
+    return data
+
+@app.post("/npc/gambler")
+def npc_gambler(payload: dict = Body(...)):
+    session_id = payload.get("session_id")
+    player_choice = payload.get("player_choice")
+    session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    res = requests.post(f"{NPC_SERVICE_URL}/npc/gambler", json={"session_id": session_id, "player_choice": player_choice})
+    return res.json()
+
 @app.post("/forward")
 def go_forward_endpoint(payload: dict = Body(...)):
     session_id = payload.get("session_id")
     if not session_id:
         raise HTTPException(status_code=400, detail="Missing session_id")
-
     session = SESSIONS.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-
     room = session["current_room"]
 
-    if room.get("enemy") is not None:
+    # If in city, always spawn a new enemy when going forward
+    if room.get("type") == "city":
+        new_enemy = fetch_enemy_from_service()
+        session["current_room"] = {"type": "enemy", "enemy": new_enemy, "description": f"You see a {new_enemy['name']}."}
+        return {"enemy": new_enemy, "description": session["current_room"]["description"]}
+
+    # If enemy is alive, can't go forward
+    if room.get("enemy") is not None and room["enemy"].get("hp", 0) > 0:
         return {"message": "Cannot move forward, enemy is alive!"}
 
-    # Generate new enemy
+    # Randomly send player to city every 3 rooms
+    if session["rooms_cleared"] > 0 and session["rooms_cleared"] % 3 == 0:
+        session["current_room"] = {"type": "city", "description": "You arrive in the city. Meet the NPCs!"}
+        return {"message": "You arrive in the city!", "room": session["current_room"]}
+
+    # Otherwise, spawn a new enemy
     new_enemy = fetch_enemy_from_service()
-    room["enemy"] = new_enemy
-    room["description"] = f"You see a {new_enemy['name']}."
-    return {"enemy": new_enemy, "description": room["description"]}
+    session["current_room"] = {"type": "enemy", "enemy": new_enemy, "description": f"You see a {new_enemy['name']}."}
+    return {"enemy": new_enemy, "description": session["current_room"]["description"]}
 
 @app.get("/next-action")
 def next_action(session_id: str):

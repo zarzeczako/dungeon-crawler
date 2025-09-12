@@ -24,7 +24,7 @@ def create_player(payload: PlayerCreate):
         "name": payload.name,
         "level": 1,
         "exp": 0,
-        "exp_to_next": 20,
+        "exp_to_next": 30,
         "hp": 100,        
         "max_hp": 100,
         "attack": 10,
@@ -47,6 +47,7 @@ def add_exp(name: str, exp: int):
         player["exp_to_next"] = int(player["exp_to_next"] * 1.5)
         player["max_hp"] += 20
         player["attack"] += 3
+        player["defense"] += 2
         leveled_up = True
     
     response = player.copy()
